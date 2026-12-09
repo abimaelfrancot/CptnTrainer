@@ -1,0 +1,29 @@
+name: Build CptnTrainer (fork)
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Trainer DLL
+        working-directory: CptnTrainer-src/Trainer src
+        run: cargo build --release
+      - name: Injector
+        working-directory: CptnTrainer-src/DLL Injector
+        run: cargo build --release
+      - name: Collect
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "CptnTrainer-src/Trainer src/target/release/CptnTrainer.dll" dist/
+          Copy-Item "CptnTrainer-src/DLL Injector/target/release/CptnTrainer-Injector.exe" dist/
+          Get-FileHash dist/* -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" } | Set-Content dist/SHA256.txt
+          "Built from abimaelfrancot/CptnTrainer at $env:GITHUB_SHA. CptnTrainer by CptnMath: https://github.com/CptnMathh/CptnTrainer" | Set-Content dist/BUILD.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CptnTrainer
+          path: dist/
+          if-no-files-found: error
