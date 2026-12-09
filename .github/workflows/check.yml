@@ -1,0 +1,11 @@
+name: check (fork only)
+on: push
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo check (trainer)
+        working-directory: CptnTrainer-src/Trainer src
+        run: cargo check --all-targets
