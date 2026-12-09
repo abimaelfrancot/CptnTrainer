@@ -1163,6 +1163,10 @@ const DELETE_ENTITY: [u64; 2] = [0x18DF_83E9_A16B_15F6, 0xEA38_6986_E177_01A1];
 /// When the spawned vehicles' live-state clean-up is due, about three seconds
 /// after creation; several can be pending at once.
 static SPAWN_CLEAN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// How far from the player the spawn clean-up looks for the spawned car's
+/// tracker: the settle puts a car about 4 m ahead, the bigger classes
+/// further.
+const SPAWN_TRACKER_REACH: f32 = 10.0;
 /// The settle of a spawned car, bike or moto: (the frame each try is
 /// due on, the tries left, the vehicle handle to leave alone — the one
 /// closest before the spawn — and the spawn call's own answer, tried
@@ -1630,6 +1634,10 @@ const SET_VEHICLE_DOORS_LOCKED: u64 = 0;
 const SET_VEHICLE_DOORS_LOCKED_FOR_ALL_PLAYERS: u64 = 0;
 const SET_VEHICLE_DOORS_LOCKED_FOR_PED: u64 = 0;
 const SET_VEHICLE_INFLUENCES_WANTED_LEVEL: u64 = 0;
+/// SET_VEHICLE_ALARM: a vehicle's reference (two slots) and on or off — a
+/// spawned car is given no alarm, so getting back in after stepping out
+/// does not set it off.
+const SET_VEHICLE_ALARM: u64 = 0;
 /// The animpostfx stacks by index and a postfx's strength: the "no
 /// vignette" toggle zeroes every stack's strength it finds (an
 /// experiment — whether the title's vignette is one of them is what
@@ -4387,122 +4395,13 @@ impl Game {
                 }
             }
             Request::RemoveTracker => {
- // palmline's tracker removal (worldsmith by worldsmithh,
- // GPL-3.0-or-later): the closest vehicle's component mod
- // list walked, every tracker def taken out by the title's
- // own removal, the look rebuilt so the change shows. The
- // resolvers are the larp build's, byte-verified — another
- // build no-ops with the reason in the log.
-                static MODS_OK: OnceLock<bool> = OnceLock::new();
-                let ok = *MODS_OK.get_or_init(|| {
-                    let mut code = [0u8; 8];
-                    mem::read(self.base + VEH_COMP_OF, &mut code)
-                        && code == VEH_COMP_OF_CODE
-                        && mem::read(self.base + VEH_MOD_REMOVE, &mut code)
-                        && code == VEH_MOD_REMOVE_CODE
-                        && mem::read(self.base + VEH_MOD_REBUILD, &mut code)
-                        && code == VEH_MOD_REBUILD_CODE
-                });
-                if !ok {
-                    return Err(
-                        "not this build: the title's vehicle mod functions were not recognized"
-                            .into(),
-                    );
-                }
-                let ped_ptr = mem::read_u64(self.base + LOCAL_PED_RVA)
-                    .filter(|&p| p > 0x10000)
-                    .ok_or("no local ped pointer")? as usize;
-                let Some(at) = self.entity_pos(ped_ptr) else {
-                    return Err("the local ped has no position".into());
-                };
-                let Some((storage, stride, slots_addr, capacity)) = self.pool_at(VEHICLE_POOL_RVA)
-                else {
-                    return Err("the vehicle pool does not read".into());
-                };
-                let Some(slots) = self.pool_slots(capacity, slots_addr) else {
-                    return Err("the vehicle pool does not read".into());
-                };
- // palmline's nearest-in-4m: the car the player sits in or
- // stands next to.
-                let mut best: Option<(f32, usize)> = None;
-                for (i, &slot) in slots.iter().enumerate() {
-                    if (slot & 0x1FFFF) != 0x1FFFF {
-                        continue;
+ // SAFETY: forwarded from this function's contract.
+                unsafe { self.remove_tracker_near(4.0) }.map(|removed| {
+                    if removed == 1 {
+                        "Tracker removed — the car is yours to keep or sell.".into()
+                    } else {
+                        format!("{removed} tracker mods removed.")
                     }
-                    let entity = storage + i * stride as usize;
-                    let Some(pos) = self.entity_pos(entity) else {
-                        continue;
-                    };
-                    let d = (pos[0] - at[0]).hypot(pos[1] - at[1]);
-                    if d < 4.0 && best.is_none_or(|(bd, _)| d < bd) {
-                        best = Some((d, entity));
-                    }
-                }
-                let Some((_, veh)) = best else {
-                    return Err("get in or next to a car first".into());
-                };
-                let id = mem::read_u32(veh + 0x9C).ok_or("the vehicle has no id")?;
- // SAFETY: the byte-verified component resolver of the
- // title, called on its own thread with the entity id.
-                let comp = unsafe {
-                    let f: unsafe extern "win64" fn(u32) -> usize =
-                        std::mem::transmute(self.base + VEH_COMP_OF);
-                    f(id)
-                };
-                if comp < 0x1_0000 {
-                    return Err("the vehicle's component did not resolve".into());
-                }
-                let (n, list) = (
-                    mem::read_u32(comp + 0x304).unwrap_or(0).min(512),
-                    mem::read_u64(comp + 0x308).unwrap_or(0),
-                );
-                if list < 0x1_0000 {
-                    return Err("the vehicle's mod list did not read".into());
-                }
- // A def is the tracker's when its item is the advanced
- // tracker or its removal key is the tracker slot — the
- // slot lookup of the larp build is a verified identity,
- // so the def's key IS the slot.
-                let mut removed = 0usize;
-                for i in 0..u64::from(n) {
-                    let Some(d) = mem::read_u64((list + 8 * i) as usize).filter(|&d| d > 0x10000)
-                    else {
-                        continue;
-                    };
-                    let item = mem::read_u32(d as usize + 0x20).unwrap_or(0);
-                    let key = mem::read_u64(d as usize + 0x10)
-                        .filter(|&k| k > 0x10000)
-                        .and_then(|k| mem::read_u32(k as usize + 0xC))
-                        .unwrap_or(0);
-                    if key == 0 || (item != ADVANCED_TRACKER && key != TRACKER_SLOT) {
-                        continue;
-                    }
- // SAFETY: the byte-verified removal of the title, with
- // the def's own key as palmline resolves it.
-                    unsafe {
-                        let f: unsafe extern "win64" fn(usize, u32) =
-                            std::mem::transmute(self.base + VEH_MOD_REMOVE);
-                        f(comp, key);
-                    }
-                    removed += 1;
-                }
-                if removed == 0 {
-                    return Err("this car has no tracker".into());
-                }
- // SAFETY: the byte-verified rebuild, palmline's slots.
-                unsafe {
-                    let f: unsafe extern "win64" fn(usize, usize, u32, usize) -> usize =
-                        std::mem::transmute(self.base + VEH_MOD_REBUILD);
-                    f(comp + 0x10, veh, 0xB, comp + 0x60);
-                }
-                log(&format!(
-                    "remove tracker on {veh:#x}: {removed} removed, list now {}",
-                    mem::read_u32(comp + 0x304).unwrap_or(0)
-                ));
-                Ok(if removed == 1 {
-                    "Tracker removed — the car is yours to keep or sell.".into()
-                } else {
-                    format!("{removed} tracker mods removed.")
                 })
             }
             Request::VehicleEngine => {
@@ -7920,8 +7819,132 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         unsafe { self.native(hash, &full) }
     }
 
- /// Clear a live vehicle's locks, stolen/wanted state and map markers.
- /// The saved garage record's installed anti-theft tracker is separate.
+ /// palmline's tracker removal on the closest vehicle within `radius`
+ /// metres of the player (the "Remove tracker" item asks within 4 m, the
+ /// spawn clean-up within its own reach); how many tracker defs it took
+ /// out.
+ ///
+ /// # Safety
+ /// On the title's thread, from the deferred call: it calls the title's
+ /// own vehicle mod functions.
+    unsafe fn remove_tracker_near(&self, radius: f32) -> Result<usize, String> {
+ // palmline's tracker removal (worldsmith by worldsmithh,
+ // GPL-3.0-or-later): the closest vehicle's component mod
+ // list walked, every tracker def taken out by the title's
+ // own removal, the look rebuilt so the change shows. The
+ // resolvers are the larp build's, byte-verified — another
+ // build no-ops with the reason in the log.
+        static MODS_OK: OnceLock<bool> = OnceLock::new();
+        let ok = *MODS_OK.get_or_init(|| {
+            let mut code = [0u8; 8];
+            mem::read(self.base + VEH_COMP_OF, &mut code)
+                && code == VEH_COMP_OF_CODE
+                && mem::read(self.base + VEH_MOD_REMOVE, &mut code)
+                && code == VEH_MOD_REMOVE_CODE
+                && mem::read(self.base + VEH_MOD_REBUILD, &mut code)
+                && code == VEH_MOD_REBUILD_CODE
+        });
+        if !ok {
+            return Err(
+                "not this build: the title's vehicle mod functions were not recognized"
+                    .into(),
+            );
+        }
+        let ped_ptr = mem::read_u64(self.base + LOCAL_PED_RVA)
+            .filter(|&p| p > 0x10000)
+            .ok_or("no local ped pointer")? as usize;
+        let Some(at) = self.entity_pos(ped_ptr) else {
+            return Err("the local ped has no position".into());
+        };
+        let Some((storage, stride, slots_addr, capacity)) = self.pool_at(VEHICLE_POOL_RVA)
+        else {
+            return Err("the vehicle pool does not read".into());
+        };
+        let Some(slots) = self.pool_slots(capacity, slots_addr) else {
+            return Err("the vehicle pool does not read".into());
+        };
+ // palmline's nearest: the car the player sits in or stands
+ // next to (4 m), or a fresh spawn within `radius`.
+        let mut best: Option<(f32, usize)> = None;
+        for (i, &slot) in slots.iter().enumerate() {
+            if (slot & 0x1FFFF) != 0x1FFFF {
+                continue;
+            }
+            let entity = storage + i * stride as usize;
+            let Some(pos) = self.entity_pos(entity) else {
+                continue;
+            };
+            let d = (pos[0] - at[0]).hypot(pos[1] - at[1]);
+            if d < radius && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, entity));
+            }
+        }
+        let Some((_, veh)) = best else {
+            return Err("get in or next to a car first".into());
+        };
+        let id = mem::read_u32(veh + 0x9C).ok_or("the vehicle has no id")?;
+ // SAFETY: the byte-verified component resolver of the
+ // title, called on its own thread with the entity id.
+        let comp = unsafe {
+            let f: unsafe extern "win64" fn(u32) -> usize =
+                std::mem::transmute(self.base + VEH_COMP_OF);
+            f(id)
+        };
+        if comp < 0x1_0000 {
+            return Err("the vehicle's component did not resolve".into());
+        }
+        let (n, list) = (
+            mem::read_u32(comp + 0x304).unwrap_or(0).min(512),
+            mem::read_u64(comp + 0x308).unwrap_or(0),
+        );
+        if list < 0x1_0000 {
+            return Err("the vehicle's mod list did not read".into());
+        }
+ // A def is the tracker's when its item is the advanced
+ // tracker or its removal key is the tracker slot — the
+ // slot lookup of the larp build is a verified identity,
+ // so the def's key IS the slot.
+        let mut removed = 0usize;
+        for i in 0..u64::from(n) {
+            let Some(d) = mem::read_u64((list + 8 * i) as usize).filter(|&d| d > 0x10000)
+            else {
+                continue;
+            };
+            let item = mem::read_u32(d as usize + 0x20).unwrap_or(0);
+            let key = mem::read_u64(d as usize + 0x10)
+                .filter(|&k| k > 0x10000)
+                .and_then(|k| mem::read_u32(k as usize + 0xC))
+                .unwrap_or(0);
+            if key == 0 || (item != ADVANCED_TRACKER && key != TRACKER_SLOT) {
+                continue;
+            }
+ // SAFETY: the byte-verified removal of the title, with
+ // the def's own key as palmline resolves it.
+            unsafe {
+                let f: unsafe extern "win64" fn(usize, u32) =
+                    std::mem::transmute(self.base + VEH_MOD_REMOVE);
+                f(comp, key);
+            }
+            removed += 1;
+        }
+        if removed == 0 {
+            return Err("this car has no tracker".into());
+        }
+ // SAFETY: the byte-verified rebuild, palmline's slots.
+        unsafe {
+            let f: unsafe extern "win64" fn(usize, usize, u32, usize) -> usize =
+                std::mem::transmute(self.base + VEH_MOD_REBUILD);
+            f(comp + 0x10, veh, 0xB, comp + 0x60);
+        }
+        log(&format!(
+            "remove tracker on {veh:#x}: {removed} removed, list now {}",
+            mem::read_u32(comp + 0x304).unwrap_or(0)
+        ));
+        Ok(removed)
+    }
+
+ /// Clear a live vehicle's locks, stolen/wanted state, alarm and map markers.
+ /// The anti-theft tracker is taken out apart ([`Self::remove_tracker_near`]).
  /// `veh` and `ped` are entity references (two slots each).
  ///
  /// # Safety
@@ -7942,6 +7965,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 [veh[0], veh[1], 0].as_slice(),
             ),
             (SET_VEHICLE_IS_STOLEN, [veh[0], veh[1], 0].as_slice()),
+            (SET_VEHICLE_ALARM, [veh[0], veh[1], 0].as_slice()),
         ] {
  // Logged before the call: these are guessed hashes, and a
  // wrong one can take the game down — the log's last line
@@ -9658,7 +9682,15 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 }
  // SAFETY: as above; the strip's natives take the two
  // references' slots.
-                unsafe { self.strip_vehicle([veh[0], veh[1]], [me[0], me[1]]) }.map(Some)
+                let line = unsafe { self.strip_vehicle([veh[0], veh[1]], [me[0], me[1]]) }?;
+ // The spawned car is the player's: its tracker goes too, the
+ // closest vehicle within the settle's reach (none on a car
+ // that came without one, which is not an error here).
+                let tracker = match unsafe { self.remove_tracker_near(SPAWN_TRACKER_REACH) } {
+                    Ok(n) => format!("{n} tracker mods removed"),
+                    Err(why) => format!("tracker: {why}"),
+                };
+                Ok(Some(format!("{line}; {tracker}")))
             })();
             match cleaned {
                 Ok(Some(line)) => log(&format!("update {frame}: spawn clean-up: {line}")),
